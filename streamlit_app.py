@@ -363,7 +363,7 @@ if st.button("Scrape Paper Metadata"):
                 f"Finished. {successful_count} papers scraped successfully."
             )
 
-                st.dataframe(
+            st.dataframe(
                 scraped_df,
                 use_container_width=True,
                 column_config={
