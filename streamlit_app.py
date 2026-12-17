@@ -265,6 +265,22 @@ def download_pdfs_and_generate_report(start, end):
                             record["Status"] = "Failed - unexpected landing page host"
                         else:
                             soup = BeautifulSoup(page.text, "html.parser")
+                            st.write("HTTP Status:", page.status_code)
+                            st.write("Final URL:", page.url)
+                            st.write("Page Title:", clean_text(soup.title))
+                            
+                            pdf_candidates = [
+                                a.get("href")
+                                for a in soup.find_all("a", href=True)
+                                if ".pdf" in a.get("href", "").lower()
+                            ]
+                            
+                            st.write("PDF Links Found:", pdf_candidates)
+                            
+                            st.write(
+                                "Download button present:",
+                                "Download a PDF" in soup.get_text()
+                            )
                             record["PDF URL"] = find_pdf_url(soup, page.url)
                             if not record["PDF URL"]:
                                 record["Status"] = "PDF link unavailable - open paper page"
