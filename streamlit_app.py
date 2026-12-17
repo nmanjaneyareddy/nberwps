@@ -3,10 +3,14 @@
 Run: streamlit run streamlit_app.py
 Dependencies: streamlit, requests, pandas, beautifulsoup4, PyPDF2, openpyxl
 """
+import os
 import re
+import shutil
+import tempfile
 import time
+import json
 from io import BytesIO
-from pathlib import PurePath
+from pathlib import Path, PurePath
 from urllib.parse import urljoin, urlparse
 from zipfile import ZipFile
 
@@ -15,6 +19,11 @@ import requests
 import streamlit as st
 from bs4 import BeautifulSoup
 from PyPDF2 import PdfReader
+from selenium import webdriver
+from selenium.webdriver.chrome.service import Service
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.common.exceptions import TimeoutException, WebDriverException
 
 st.set_page_config(page_title="NBER Working Papers Tool", page_icon="📄", layout="wide")
 
@@ -217,28 +226,118 @@ def pdf_record(paper_number):
     }
 
 
-def read_limited_pdf(response, limit):
-    if not safe_nber_url(response.url):
-        raise ValueError("Unexpected PDF destination")
-    mime = response.headers.get("Content-Type", "").split(";")[0].strip().lower()
-    if mime not in ("application/pdf", "application/octet-stream"):
-        raise ValueError(f"Expected PDF, received {mime or 'unknown content type'}")
-    size = response.headers.get("Content-Length", "")
-    if size.isdigit() and int(size) > limit:
-        raise ValueError("PDF exceeds configured file/batch size limit")
-    data = bytearray()
-    for chunk in response.iter_content(chunk_size=65536):
-        if chunk:
-            data.extend(chunk)
-            if len(data) > limit:
-                raise ValueError("PDF exceeds configured file/batch size limit")
-    if not data.startswith(b"%PDF-"):
-        raise ValueError("Response is not a valid PDF file")
-    return bytes(data)
+def launch_browser(download_dir):
+    chromium = shutil.which("chromium") or shutil.which("chromium-browser") or shutil.which("google-chrome")
+    chromedriver = shutil.which("chromedriver")
+    if not chromium or not chromedriver:
+        raise RuntimeError("Chromium or ChromeDriver is missing. Add chromium and chromium-driver to packages.txt.")
+    options = webdriver.ChromeOptions()
+    options.binary_location = chromium
+    options.add_argument("--headless=new")
+    options.add_argument("--disable-dev-shm-usage")
+    # Only enable the following in an isolated container that requires it.
+    if os.environ.get("NBER_CHROME_NO_SANDBOX") == "1":
+        options.add_argument("--no-sandbox")
+    options.add_experimental_option("prefs", {
+        "download.default_directory": str(download_dir),
+        "download.prompt_for_download": False,
+        "download.directory_upgrade": True,
+        "plugins.always_open_pdf_externally": True,
+    })
+    options.set_capability("goog:loggingPrefs", {"performance": "ALL"})
+    driver = webdriver.Chrome(service=Service(chromedriver), options=options)
+    driver.set_page_load_timeout(45)
+    return driver
+
+
+def observed_access_denial(driver, paper_url, pdf_url=""):
+    """Return the actual observed denial status for this paper, not other resources."""
+    targets = {paper_url.split("#")[0].split("?")[0]}
+    if pdf_url:
+        targets.add(pdf_url.split("#")[0].split("?")[0])
+    for entry in driver.get_log("performance"):
+        try:
+            msg = json.loads(entry["message"])["message"]
+            if msg["method"] != "Network.responseReceived":
+                continue
+            response = msg["params"]["response"]
+            url = response["url"].split("#")[0].split("?")[0]
+            if url in targets and int(response["status"]) in (401, 403, 429):
+                return f"HTTP {int(response['status'])}"
+        except (KeyError, TypeError, ValueError):
+            continue
+    title = driver.title.lower()
+    if any(hint in title for hint in ("403 forbidden", "access denied", "too many requests", "verify you are human")):
+        return driver.title
+    return ""
+
+
+def visible_pdf_link(driver, paper_code):
+    for element in driver.find_elements(By.CSS_SELECTOR, "a[href]"):
+        label = ((element.get_attribute("aria-label") or "") + " " + element.text).lower()
+        url = element.get_attribute("href") or ""
+        if ("download" in label and "pdf" in label and
+                safe_nber_url(url) and
+                urlparse(url).path.lower().endswith("/" + paper_code.lower() + ".pdf")
+                and element.is_displayed() and element.is_enabled()):
+            return element
+    return False
+
+
+def browser_download_one(driver, directory, record):
+    paper_url = record["Paper URL"]
+    driver.get_log("performance")
+    driver.get(paper_url)
+    if not safe_nber_url(driver.current_url):
+        raise ValueError("Unexpected paper landing page")
+    denial = observed_access_denial(driver, paper_url)
+    if denial:
+        return None, f"Access stopped - {denial}"
+    # Reject optional cookie consent, when shown.
+    for button in driver.find_elements(By.XPATH, "//button[normalize-space()='Reject']"):
+        if button.is_displayed() and button.is_enabled():
+            button.click()
+            break
+    try:
+        link = WebDriverWait(driver, 18).until(
+            lambda d: visible_pdf_link(d, record["Working Paper"])
+        )
+    except TimeoutException:
+        denial = observed_access_denial(driver, paper_url)
+        if denial:
+            return None, f"Access stopped - {denial}"
+        return None, "No visible PDF download button - authorised browser access required"
+    record["PDF URL"] = link.get_attribute("href")
+    original_files = set(directory.iterdir())
+    # Follow the real button, rather than constructing a URL or modifying request headers.
+    link.click()
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        denial = observed_access_denial(driver, paper_url, record["PDF URL"])
+        if denial:
+            return None, f"Access stopped - {denial}"
+        files = set(directory.iterdir()) - original_files
+        for file in files:
+            if not file.is_file():
+                continue
+            if file.stat().st_size > MAX_PDF_BYTES:
+                # Abandon the browser session rather than continue an oversized download.
+                return None, "Access stopped - file exceeds 25 MB size limit"
+        completed = [f for f in files if f.is_file() and f.suffix.lower() == ".pdf"]
+        partial = [f for f in files if f.suffix.lower() in (".crdownload", ".tmp")]
+        if completed and not partial:
+            path = completed[0]
+            data = path.read_bytes()
+            path.unlink()
+            if not data.startswith(b"%PDF-"):
+                return None, "Failed - downloaded file is not a valid PDF"
+            return data, "Downloaded"
+        time.sleep(0.5)
+    return None, "Download timed out after clicking the visible button"
 
 
 def download_pdfs_and_generate_report(start, end):
-    """Follow published PDF links within a session; do not retry denied access."""
+    """Render the NBER page, click its published PDF button, and report the result."""
     rows = []
     zip_buffer = BytesIO()
     progress = st.progress(0)
@@ -246,79 +345,46 @@ def download_pdfs_and_generate_report(start, end):
     total = end - start + 1
     batch_bytes = 0
     stopped_reason = ""
-
-    with new_session() as session, ZipFile(zip_buffer, "w") as archive:
-        for i, number in enumerate(range(start, end + 1), 1):
-            record = pdf_record(number)
-            if stopped_reason:
-                record["Status"] = f"Skipped - {stopped_reason}"
-            else:
-                status.write(f"Processing w{number}...")
-                try:
-                    with session.get(record["Paper URL"], timeout=TIMEOUT) as page:
-                        if page.status_code in (401, 403, 429):
-                            stopped_reason = f"landing page returned HTTP {page.status_code}"
-                            record["Status"] = f"Access stopped - HTTP {page.status_code}"
-                        elif page.status_code != 200:
-                            record["Status"] = f"Failed - landing page HTTP {page.status_code}"
-                        elif not safe_nber_url(page.url):
-                            record["Status"] = "Failed - unexpected landing page host"
-                        else:
-                            soup = BeautifulSoup(page.text, "html.parser")
-                            st.write("HTTP Status:", page.status_code)
-                            st.write("Final URL:", page.url)
-                            st.write("Page Title:", clean_text(soup.title))
-                            
-                            pdf_candidates = [
-                                a.get("href")
-                                for a in soup.find_all("a", href=True)
-                                if ".pdf" in a.get("href", "").lower()
-                            ]
-                            
-                            st.write("PDF Links Found:", pdf_candidates)
-                            
-                            st.write(
-                                "Download button present:",
-                                "Download a PDF" in soup.get_text()
-                            )
-                            record["PDF URL"] = find_pdf_url(soup, page.url)
-                            if not record["PDF URL"]:
-                                record["Status"] = "PDF link unavailable - open paper page"
-                            else:
-                                # Use the actual page just visited as the referring page.
-                                # No access tokens, credentials, or browser impersonation.
-                                with session.get(
-                                    record["PDF URL"],
-                                    headers={"Referer": page.url},
-                                    timeout=TIMEOUT,
-                                    stream=True,
-                                ) as pdf:
-                                    if pdf.status_code in (401, 403, 429):
-                                        stopped_reason = f"PDF returned HTTP {pdf.status_code}"
-                                        record["Status"] = f"Access stopped - HTTP {pdf.status_code}"
-                                    elif pdf.status_code != 200:
-                                        record["Status"] = f"Failed - PDF HTTP {pdf.status_code}"
-                                    else:
-                                        remaining = MAX_BATCH_BYTES - batch_bytes
-                                        content = read_limited_pdf(pdf, min(MAX_PDF_BYTES, remaining))
-                                        reader = PdfReader(BytesIO(content))
-                                        pages = len(reader.pages)
-                                        filename = f"w{number}.pdf"
-                                        archive.writestr(filename, content)
-                                        batch_bytes += len(content)
-                                        record.update({
-                                            "Status": "Downloaded",
-                                            "File Name": filename,
-                                            "Number of Pages": pages,
-                                        })
-                                        if batch_bytes >= MAX_BATCH_BYTES:
-                                            stopped_reason = "batch size limit reached"
-                except Exception as exc:
-                    record["Status"] = f"Failed - {exc}"
-                if not stopped_reason and i < total:
-                    time.sleep(DELAY_SECONDS)
-            rows.append(record)
-            progress.progress(i / total)
+    with tempfile.TemporaryDirectory(prefix="nber-pdf-") as folder:
+        directory = Path(folder).resolve()
+        driver = launch_browser(directory)
+        try:
+            with ZipFile(zip_buffer, "w") as archive:
+                for i, number in enumerate(range(start, end + 1), 1):
+                    record = pdf_record(number)
+                    if stopped_reason:
+                        record["Status"] = f"Skipped - {stopped_reason}"
+                    else:
+                        status.write(f"Opening browser for w{number}...")
+                        try:
+                            content, message = browser_download_one(driver, directory, record)
+                            record["Status"] = message
+                            if message.startswith("Access stopped"):
+                                stopped_reason = message
+                            elif content is not None:
+                                if batch_bytes + len(content) > MAX_BATCH_BYTES:
+                                    stopped_reason = "batch size limit reached"
+                                    record["Status"] = stopped_reason
+                                else:
+                                    filename = f"w{number}.pdf"
+                                    pages = len(PdfReader(BytesIO(content)).pages)
+                                    archive.writestr(filename, content)
+                                    batch_bytes += len(content)
+                                    record.update({"File Name": filename, "Number of Pages": pages})
+                            elif "timed out" in message.lower():
+                                # Avoid concurrent or unfinished downloads.
+                                stopped_reason = message
+                        except (WebDriverException, OSError, ValueError) as exc:
+                            record["Status"] = f"Browser error - {str(exc).splitlines()[0]}"
+                            stopped_reason = "browser error"
+                        except Exception as exc:
+                            record["Status"] = f"Failed - {exc}"
+                        if not stopped_reason and i < total:
+                            time.sleep(DELAY_SECONDS)
+                    rows.append(record)
+                    progress.progress(i / total)
+        finally:
+            driver.quit()
     status.write("PDF processing finished.")
     report = pd.DataFrame(rows)
     return zip_buffer.getvalue(), dataframe_to_excel(report, "PDF Page Counts"), report
@@ -406,7 +472,7 @@ def count_uploaded_files(files):
 
 
 st.title("NBER Working Papers Scraper and Downloader")
-st.caption("Metadata retrieval, full-text access, Excel reports and PDF page counts.")
+st.caption("v3.0 · Metadata, browser-based PDF downloads, Excel reports and page counts.")
 
 metadata_tab, download_tab, upload_tab = st.tabs(
     ["Paper metadata", "PDF downloads", "Upload & count pages"]
@@ -433,7 +499,7 @@ with metadata_tab:
 
 with download_tab:
     st.header("Download PDFs and generate page-count report")
-    st.info("Use only when automated access is authorised by NBER. A paper visible in your browser may not be accessible to Streamlit Cloud. The tool stops on access denial and provides the landing page link.")
+    st.info("Uses Chromium to render the paper and click its actual download button. Automated access must be permitted by NBER. Streamlit Cloud may not have the same access as your institutional browser.")
     with st.form("download_form"):
         col3, col4 = st.columns(2)
         start = col3.text_input("Download start number", value="36108")
