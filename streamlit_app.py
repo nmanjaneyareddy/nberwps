@@ -118,6 +118,7 @@ def scrape_single_nber_paper(paper_number):
     paper_code = f"w{paper_number}"
     paper_url = f"{BASE_URL}/papers/{paper_code}"
     pdf_url = f"{BASE_URL}/system/files/working_papers/{paper_code}/{paper_code}.pdf"
+    doi_url = f"https://doi.org/10.3386/{paper_code}"
 
     result = {
         "Title": "",
@@ -126,6 +127,7 @@ def scrape_single_nber_paper(paper_number):
         "Date": "",
         "Abstract": "",
         "PaperURL": paper_url,
+        "DOI": doi_url,
         "PDFURL": pdf_url,
         "Publisher": "NBER",
         "Place": "Cambridge",
@@ -361,9 +363,23 @@ if st.button("Scrape Paper Metadata"):
                 f"Finished. {successful_count} papers scraped successfully."
             )
 
-            st.dataframe(
+                st.dataframe(
                 scraped_df,
-                use_container_width=True
+                use_container_width=True,
+                column_config={
+                    "PaperURL": st.column_config.LinkColumn(
+                        "Full Text Access",
+                        display_text="Open NBER Paper"
+                    ),
+                    "DOI": st.column_config.LinkColumn(
+                        "DOI",
+                        display_text="View Paper"
+                    )
+                },
+                column_order=[
+                    col for col in scraped_df.columns
+                    if col != "PDFURL"
+                ]
             )
 
             excel_file = dataframe_to_excel(
@@ -458,7 +474,54 @@ if st.button("Download PDFs and Generate Report"):
         st.error("PDF download failed.")
         st.exception(error)
 
+# ---------------- Section 3 ----------------
 
+st.header("PDF Page Count - Upload Files")
+
+uploaded_pdfs = st.file_uploader(
+    "Select downloaded NBER PDF files",
+    type=["pdf"],
+    accept_multiple_files=True
+)
+
+if uploaded_pdfs:
+    pdf_records = []
+
+    for pdf_file in uploaded_pdfs:
+        try:
+            reader = PdfReader(
+                BytesIO(pdf_file.getvalue())
+            )
+
+            pdf_records.append({
+                "File Name": pdf_file.name,
+                "Number of Pages": len(reader.pages),
+                "Status": "Success"
+            })
+
+        except Exception as error:
+            pdf_records.append({
+                "File Name": pdf_file.name,
+                "Number of Pages": None,
+                "Status": str(error)
+            })
+
+    report_df = pd.DataFrame(pdf_records)
+
+    st.dataframe(
+        report_df,
+        use_container_width=True
+    )
+
+    st.download_button(
+        label="Download Page Count Report",
+        data=dataframe_to_excel(
+            report_df,
+            "PDF Page Counts"
+        ),
+        file_name="nber_pdf_page_counts.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    )
 # ---------------- Disclaimer ----------------
 
 st.markdown("---")
