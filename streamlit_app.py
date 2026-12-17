@@ -1,535 +1,463 @@
-import streamlit as st
-import requests
-from io import BytesIO
-from zipfile import ZipFile
-from PyPDF2 import PdfReader
-import pandas as pd
-from bs4 import BeautifulSoup
+"""NBER Working Papers metadata, PDF download and page-count tool.
+
+Run: streamlit run streamlit_app.py
+Dependencies: streamlit, requests, pandas, beautifulsoup4, PyPDF2, openpyxl
+"""
 import re
 import time
+from io import BytesIO
+from pathlib import PurePath
+from urllib.parse import urljoin, urlparse
+from zipfile import ZipFile
 
+import pandas as pd
+import requests
+import streamlit as st
+from bs4 import BeautifulSoup
+from PyPDF2 import PdfReader
 
-# ---------------- Page config ----------------
-
-st.set_page_config(
-    page_title="NBER Working Papers Tool",
-    page_icon="📄",
-    layout="wide"
-)
-
-
-# ---------------- Constants ----------------
-
-HEADERS = {
-    "User-Agent": "Mozilla/5.0"
-}
+st.set_page_config(page_title="NBER Working Papers Tool", page_icon="📄", layout="wide")
 
 BASE_URL = "https://www.nber.org"
+HEADERS = {"User-Agent": "NBER-Working-Papers-Research-Tool/2.0"}
+ALLOWED_HOSTS = {"www.nber.org", "nber.org"}
+MAX_PAPERS = 100
+MAX_PDF_BYTES = 25 * 1024 * 1024
+MAX_BATCH_BYTES = 100 * 1024 * 1024
+TIMEOUT = (10, 60)
+DELAY_SECONDS = 1.0
 
-
-# ---------------- Helpers ----------------
 
 def clean_text(value):
     if value is None:
         return ""
-
     return " ".join(value.get_text(" ", strip=True).split())
 
 
 def get_authors(soup):
-    """
-    Extract only the authors attached to the current paper.
-    Broad /people/ searches also capture navigation and recommended-paper authors.
-    """
-    author_selectors = [
+    selectors = [
         ".page-header__authors a[href*='/people/']",
         ".field--name-field-authors a[href*='/people/']",
         ".field--name-field-author a[href*='/people/']",
-        "[class*='author'] a[href*='/people/']"
+        "[class*='author'] a[href*='/people/']",
     ]
-
-    author_links = []
-
-    for selector in author_selectors:
-        author_links = soup.select(selector)
-
-        if author_links:
+    links = []
+    for selector in selectors:
+        links = soup.select(selector)
+        if links:
             break
+    if not links:
+        title = soup.select_one("h1")
+        header = title.find_parent("header") if title else None
+        if header:
+            links = header.select("a[href*='/people/']")
+    if links:
+        return ", ".join(dict.fromkeys(clean_text(a) for a in links if clean_text(a)))
+    authors = soup.select("meta[name='citation_author']")
+    return ", ".join(dict.fromkeys(a.get("content", "").strip() for a in authors if a.get("content")))
 
-    if not author_links:
-        title_el = soup.select_one("h1")
-        header_container = title_el.find_parent("header") if title_el else None
 
-        if header_container:
-            author_links = header_container.select("a[href*='/people/']")
+def safe_nber_url(url):
+    value = urlparse(url)
+    return value.scheme == "https" and value.hostname in ALLOWED_HOSTS
 
-    authors = []
 
-    for author_link in author_links:
-        author_name = clean_text(author_link)
-
-        if author_name and author_name not in authors:
-            authors.append(author_name)
-
-    return ", ".join(authors)
+def find_pdf_url(soup, page_url):
+    """Extract a PDF link actually published on the paper landing page."""
+    selectors = [
+        ".gate-band__links a[href]",
+        ".authorize-banner a[href]",
+        "a[aria-label*='Download the PDF'][href]",
+        "a[href*='/system/files/working_papers/'][href]",
+    ]
+    for selector in selectors:
+        for anchor in soup.select(selector):
+            url = urljoin(page_url, anchor.get("href", ""))
+            path = urlparse(url).path.lower()
+            code = urlparse(page_url).path.rstrip("/").split("/")[-1].lower()
+            if safe_nber_url(url) and path.endswith("/" + code + ".pdf"):
+                return url
+    return ""
 
 
 def dataframe_to_excel(df, sheet_name):
-    excel_buffer = BytesIO()
-
-    with pd.ExcelWriter(excel_buffer, engine="openpyxl") as writer:
+    buffer = BytesIO()
+    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
         df.to_excel(writer, index=False, sheet_name=sheet_name)
-
-    excel_buffer.seek(0)
-
-    return excel_buffer
-
-
-def get_latest_working_paper_number():
-    """
-    Fallback method:
-    NBER's listing page may be JS-rendered, so this tries recent likely paper numbers
-    and returns the highest working paper page that exists.
-    """
-
-    search_start = 36000
-    search_end = 30000
-
-    for paper_number in range(search_start, search_end, -1):
-        paper_url = f"{BASE_URL}/papers/w{paper_number}"
-
-        try:
-            response = requests.get(
-                paper_url,
-                headers=HEADERS,
-                timeout=10
-            )
-
-            if response.status_code == 200 and "Page not found" not in response.text:
-                return paper_number
-
-        except Exception:
-            pass
-
-    return None
+        # Make stable access links clickable in Excel.
+        ws = writer.sheets[sheet_name]
+        for row in ws.iter_rows(min_row=2):
+            for cell in row:
+                if isinstance(cell.value, str) and (
+                    cell.value.startswith("https://www.nber.org/papers/")
+                    or cell.value.startswith("https://doi.org/")
+                ):
+                    cell.hyperlink = cell.value
+                    cell.style = "Hyperlink"
+    return buffer.getvalue()
 
 
-def scrape_single_nber_paper(paper_number):
-    paper_code = f"w{paper_number}"
-    paper_url = f"{BASE_URL}/papers/{paper_code}"
-    pdf_url = f"{BASE_URL}/system/files/working_papers/{paper_code}/{paper_code}.pdf"
-    doi_url = f"https://doi.org/10.3386/{paper_code}"
+def new_session():
+    session = requests.Session()
+    session.headers.update(HEADERS)
+    return session
 
-    result = {
+
+def metadata_record(paper_number):
+    code = f"w{paper_number}"
+    return {
         "Title": "",
-        "WorkingPaper": paper_code,
+        "WorkingPaper": code,
         "Author": "",
         "Date": "",
         "Abstract": "",
-        "PaperURL": paper_url,
-        "DOI": doi_url,
-        "PDFURL": pdf_url,
+        "PaperURL": f"{BASE_URL}/papers/{code}",
+        "DOI": "",
+        "PDFURL": "",
         "Publisher": "NBER",
         "Place": "Cambridge",
-        "Status": ""
+        "Status": "",
     }
 
+
+def scrape_single_nber_paper(paper_number, session=None):
+    record = metadata_record(paper_number)
+    owns_session = session is None
+    if owns_session:
+        session = new_session()
     try:
-        response = requests.get(
-            paper_url,
-            headers=HEADERS,
-            timeout=30
-        )
+        with session.get(record["PaperURL"], timeout=TIMEOUT) as response:
+            if response.status_code != 200:
+                record["Status"] = f"Failed - HTTP {response.status_code}"
+                return record
+            if not safe_nber_url(response.url):
+                raise ValueError("Unexpected landing page host")
+            soup = BeautifulSoup(response.text, "html.parser")
+            title = soup.select_one("h1")
+            title_text = clean_text(title)
+            if not title_text or "page not found" in title_text.lower():
+                record["Status"] = "Paper not found"
+                return record
 
-        if response.status_code != 200:
-            result["Status"] = f"Failed - HTTP {response.status_code}"
-            return result
+            record["Title"] = title_text
+            record["Author"] = get_authors(soup)
+            for selector in (
+                ".page-header__intro-inner", ".field--name-field-abstract",
+                ".abstract", "section#abstract",
+            ):
+                abstract = clean_text(soup.select_one(selector))
+                if abstract:
+                    record["Abstract"] = abstract
+                    break
+            if not record["Abstract"]:
+                meta = soup.select_one("meta[name='citation_abstract']")
+                if meta:
+                    record["Abstract"] = meta.get("content", "").strip()
 
-        if "Page not found" in response.text:
-            result["Status"] = "Not found"
-            return result
-
-        soup = BeautifulSoup(response.text, "html.parser")
-
-        # Title
-        title_el = soup.select_one("h1")
-        result["Title"] = clean_text(title_el)
-
-        # Abstract
-        abstract_candidates = [
-            soup.select_one(".page-header__intro-inner"),
-            soup.select_one(".field--name-field-abstract"),
-            soup.select_one(".abstract"),
-            soup.find("section", {"id": "abstract"})
-        ]
-
-        for abstract_el in abstract_candidates:
-            abstract_text = clean_text(abstract_el)
-            if abstract_text:
-                result["Abstract"] = abstract_text
-                break
-
-        # Authors - restrict extraction to this paper's author/header section.
-        result["Author"] = get_authors(soup)
-
-        # Date
-        page_text = soup.get_text(" ", strip=True)
-
-        date_patterns = [
-            r"Issue Date\s+([A-Za-z]+\s+\d{4})",
-            r"Date\s+([A-Za-z]+\s+\d{4})",
-            r"Published\s+([A-Za-z]+\s+\d{1,2},\s+\d{4})"
-        ]
-
-        for pattern in date_patterns:
-            match = re.search(pattern, page_text)
-
-            if match:
-                result["Date"] = match.group(1)
-                break
-
-        result["Status"] = "Scraped"
-
-    except Exception as error:
-        result["Status"] = f"Failed - {str(error)}"
-
-    return result
+            page_text = soup.get_text(" ", strip=True)
+            for pattern in (
+                r"Issue Date\s+([A-Za-z]+\s+\d{4})",
+                r"Date\s+([A-Za-z]+\s+\d{4})",
+                r"Published\s+([A-Za-z]+\s+\d{1,2},\s+\d{4})",
+            ):
+                match = re.search(pattern, page_text, flags=re.I)
+                if match:
+                    record["Date"] = match.group(1)
+                    break
+            doi = soup.select_one("meta[name='citation_doi']")
+            actual_doi = doi.get("content", "").strip() if doi else ""
+            if not actual_doi:
+                match = re.search(r"10\.3386/w\d+", page_text, re.I)
+                actual_doi = match.group(0) if match else ""
+            if actual_doi.startswith("10."):
+                record["DOI"] = f"https://doi.org/{actual_doi}"
+            record["PDFURL"] = find_pdf_url(soup, response.url)
+            record["Status"] = "Scraped"
+    except (requests.RequestException, ValueError) as exc:
+        record["Status"] = f"Failed - {exc}"
+    finally:
+        if owns_session:
+            session.close()
+    return record
 
 
-def scrape_nber_range(start, end, delay_seconds=0.2):
-    data = []
-
-    progress_bar = st.progress(0)
-    status_text = st.empty()
-
+def scrape_nber_range(start, end):
+    rows = []
+    progress = st.progress(0)
+    status = st.empty()
     total = end - start + 1
+    stopped = False
+    with new_session() as session:
+        for i, number in enumerate(range(start, end + 1), 1):
+            if stopped:
+                record = metadata_record(number)
+                record["Status"] = "Skipped - previous request denied or rate-limited"
+            else:
+                status.write(f"Retrieving w{number}...")
+                record = scrape_single_nber_paper(number, session)
+                if record["Status"] in ("Failed - HTTP 403", "Failed - HTTP 429"):
+                    stopped = True
+                elif i < total:
+                    time.sleep(DELAY_SECONDS)
+            rows.append(record)
+            progress.progress(i / total)
+    status.write("Metadata retrieval finished.")
+    return pd.DataFrame(rows)
 
-    for index, paper_number in enumerate(range(start, end + 1)):
-        status_text.write(f"Scraping w{paper_number}...")
-        paper_data = scrape_single_nber_paper(paper_number)
-        data.append(paper_data)
 
-        progress_bar.progress((index + 1) / total)
+def pdf_record(paper_number):
+    code = f"w{paper_number}"
+    return {
+        "Working Paper": code,
+        "File Name": "",
+        "Paper URL": f"{BASE_URL}/papers/{code}",
+        "PDF URL": "",
+        "Number of Pages": None,
+        "Status": "",
+    }
 
-        if delay_seconds > 0:
-            time.sleep(delay_seconds)
 
-    status_text.write("Scraping complete.")
-
-    return pd.DataFrame(data)
+def read_limited_pdf(response, limit):
+    if not safe_nber_url(response.url):
+        raise ValueError("Unexpected PDF destination")
+    mime = response.headers.get("Content-Type", "").split(";")[0].strip().lower()
+    if mime not in ("application/pdf", "application/octet-stream"):
+        raise ValueError(f"Expected PDF, received {mime or 'unknown content type'}")
+    size = response.headers.get("Content-Length", "")
+    if size.isdigit() and int(size) > limit:
+        raise ValueError("PDF exceeds configured file/batch size limit")
+    data = bytearray()
+    for chunk in response.iter_content(chunk_size=65536):
+        if chunk:
+            data.extend(chunk)
+            if len(data) > limit:
+                raise ValueError("PDF exceeds configured file/batch size limit")
+    if not data.startswith(b"%PDF-"):
+        raise ValueError("Response is not a valid PDF file")
+    return bytes(data)
 
 
 def download_pdfs_and_generate_report(start, end):
+    """Follow published PDF links within a session; do not retry denied access."""
+    rows = []
     zip_buffer = BytesIO()
-    pdf_info = []
-
-    progress_bar = st.progress(0)
-    status_text = st.empty()
-
+    progress = st.progress(0)
+    status = st.empty()
     total = end - start + 1
+    batch_bytes = 0
+    stopped_reason = ""
 
-    with ZipFile(zip_buffer, "w") as zip_file:
-        for index, paper_number in enumerate(range(start, end + 1)):
-            paper_code = f"w{paper_number}"
-            pdf_url = (
-                f"{BASE_URL}/system/files/working_papers/"
-                f"{paper_code}/{paper_code}.pdf"
-            )
+    with new_session() as session, ZipFile(zip_buffer, "w") as archive:
+        for i, number in enumerate(range(start, end + 1), 1):
+            record = pdf_record(number)
+            if stopped_reason:
+                record["Status"] = f"Skipped - {stopped_reason}"
+            else:
+                status.write(f"Processing w{number}...")
+                try:
+                    with session.get(record["Paper URL"], timeout=TIMEOUT) as page:
+                        if page.status_code in (401, 403, 429):
+                            stopped_reason = f"landing page returned HTTP {page.status_code}"
+                            record["Status"] = f"Access stopped - HTTP {page.status_code}"
+                        elif page.status_code != 200:
+                            record["Status"] = f"Failed - landing page HTTP {page.status_code}"
+                        elif not safe_nber_url(page.url):
+                            record["Status"] = "Failed - unexpected landing page host"
+                        else:
+                            soup = BeautifulSoup(page.text, "html.parser")
+                            record["PDF URL"] = find_pdf_url(soup, page.url)
+                            if not record["PDF URL"]:
+                                record["Status"] = "PDF link unavailable - open paper page"
+                            else:
+                                # Use the actual page just visited as the referring page.
+                                # No access tokens, credentials, or browser impersonation.
+                                with session.get(
+                                    record["PDF URL"],
+                                    headers={"Referer": page.url},
+                                    timeout=TIMEOUT,
+                                    stream=True,
+                                ) as pdf:
+                                    if pdf.status_code in (401, 403, 429):
+                                        stopped_reason = f"PDF returned HTTP {pdf.status_code}"
+                                        record["Status"] = f"Access stopped - HTTP {pdf.status_code}"
+                                    elif pdf.status_code != 200:
+                                        record["Status"] = f"Failed - PDF HTTP {pdf.status_code}"
+                                    else:
+                                        remaining = MAX_BATCH_BYTES - batch_bytes
+                                        content = read_limited_pdf(pdf, min(MAX_PDF_BYTES, remaining))
+                                        reader = PdfReader(BytesIO(content))
+                                        pages = len(reader.pages)
+                                        filename = f"w{number}.pdf"
+                                        archive.writestr(filename, content)
+                                        batch_bytes += len(content)
+                                        record.update({
+                                            "Status": "Downloaded",
+                                            "File Name": filename,
+                                            "Number of Pages": pages,
+                                        })
+                                        if batch_bytes >= MAX_BATCH_BYTES:
+                                            stopped_reason = "batch size limit reached"
+                except Exception as exc:
+                    record["Status"] = f"Failed - {exc}"
+                if not stopped_reason and i < total:
+                    time.sleep(DELAY_SECONDS)
+            rows.append(record)
+            progress.progress(i / total)
+    status.write("PDF processing finished.")
+    report = pd.DataFrame(rows)
+    return zip_buffer.getvalue(), dataframe_to_excel(report, "PDF Page Counts"), report
 
-            status_text.write(f"Downloading {paper_code}...")
 
-            try:
-                response = requests.get(
-                    pdf_url,
-                    headers=HEADERS,
-                    timeout=30
-                )
+def validate_range(start, end):
+    try:
+        start, end = int(start), int(end)
+    except (TypeError, ValueError):
+        raise ValueError("Enter valid whole working paper numbers.")
+    if start <= 0 or end < start:
+        raise ValueError("Enter positive paper numbers; end must be at least start.")
+    if end - start + 1 > MAX_PAPERS:
+        raise ValueError(f"Select a maximum of {MAX_PAPERS} papers per batch.")
+    return start, end
 
-                content_type = response.headers.get("Content-Type", "")
 
-                if response.status_code == 200 and "pdf" in content_type.lower():
-                    pdf_name = f"{paper_code}.pdf"
-
-                    zip_file.writestr(pdf_name, response.content)
-
-                    try:
-                        pdf_reader = PdfReader(BytesIO(response.content))
-                        num_pages = len(pdf_reader.pages)
-                    except Exception:
-                        num_pages = None
-
-                    pdf_info.append(
-                        {
-                            "Working Paper": paper_code,
-                            "File Name": pdf_name,
-                            "PDF URL": pdf_url,
-                            "Number of Pages": num_pages,
-                            "Status": "Downloaded"
-                        }
-                    )
-
-                else:
-                    pdf_info.append(
-                        {
-                            "Working Paper": paper_code,
-                            "File Name": "",
-                            "PDF URL": pdf_url,
-                            "Number of Pages": None,
-                            "Status": f"Failed - HTTP {response.status_code}"
-                        }
-                    )
-
-            except Exception as error:
-                pdf_info.append(
-                    {
-                        "Working Paper": paper_code,
-                        "File Name": "",
-                        "PDF URL": pdf_url,
-                        "Number of Pages": None,
-                        "Status": f"Failed - {str(error)}"
-                    }
-                )
-
-            progress_bar.progress((index + 1) / total)
-
-    status_text.write("Download complete.")
-
-    zip_buffer.seek(0)
-
-    report_df = pd.DataFrame(pdf_info)
-
-    excel_buffer = dataframe_to_excel(
-        report_df,
-        "PDF Page Counts"
+def show_metadata(report):
+    count = int(report["Status"].eq("Scraped").sum())
+    st.write(f"Retrieved {count} of {len(report)} paper records.")
+    st.dataframe(
+        report,
+        use_container_width=True,
+        hide_index=True,
+        column_order=[c for c in report.columns if c != "PDFURL"],
+        column_config={
+            "PaperURL": st.column_config.LinkColumn("Full Text Access", display_text="Open NBER paper"),
+            "DOI": st.column_config.LinkColumn("DOI", display_text="View paper"),
+        },
+    )
+    st.download_button(
+        "Download metadata as Excel",
+        data=dataframe_to_excel(report, "NBER Papers"),
+        file_name="nber_working_papers_metadata.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        key="metadata_xlsx",
     )
 
-    return zip_buffer, excel_buffer, report_df
+
+def show_pdf_results(result):
+    zip_data, excel_data, report = result
+    count = int(report["Status"].eq("Downloaded").sum())
+    st.write(f"Downloaded {count} of {len(report)} papers.")
+    if report["Status"].str.contains("HTTP 401|HTTP 403|HTTP 429", regex=True).any():
+        st.warning("NBER denied or rate-limited a request. The batch was stopped. Open the paper page for access; consult NBER if automated access is required.")
+    st.dataframe(
+        report,
+        use_container_width=True,
+        hide_index=True,
+        column_order=[c for c in report.columns if c != "PDF URL"],
+        column_config={
+            "Paper URL": st.column_config.LinkColumn("Full Text Access", display_text="Open NBER paper"),
+        },
+    )
+    if count:
+        st.download_button("Download all PDFs as ZIP", zip_data, "nber_papers.zip", "application/zip", key="pdf_zip")
+    else:
+        st.info("No ZIP is offered because no PDFs were downloaded.")
+    st.download_button(
+        "Download PDF page-count report as Excel",
+        excel_data,
+        "pdf_page_counts.xlsx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        key="pdf_report_xlsx",
+    )
 
 
-# ---------------- Main app ----------------
+def count_uploaded_files(files):
+    rows = []
+    for file in files:
+        name = PurePath(file.name).name
+        row = {"File Name": name, "Number of Pages": None, "Status": ""}
+        try:
+            if file.size > MAX_PDF_BYTES:
+                raise ValueError("PDF exceeds 25 MB limit")
+            content = file.getvalue()
+            if not content.startswith(b"%PDF-"):
+                raise ValueError("Not a PDF")
+            row["Number of Pages"] = len(PdfReader(BytesIO(content)).pages)
+            row["Status"] = "Success"
+        except Exception as exc:
+            row["Status"] = f"Failed - {exc}"
+        rows.append(row)
+    return pd.DataFrame(rows)
+
 
 st.title("NBER Working Papers Scraper and Downloader")
+st.caption("Metadata retrieval, full-text access, Excel reports and PDF page counts.")
 
-st.markdown(
-    """
-    This app scrapes NBER working paper metadata and downloads NBER working paper PDFs.
-    """
+metadata_tab, download_tab, upload_tab = st.tabs(
+    ["Paper metadata", "PDF downloads", "Upload & count pages"]
 )
 
-
-# ---------------- Section 1 ----------------
-
-st.header("Scrape NBER working paper metadata by range")
-
-st.write(
-    "Enter a working paper number range. Example: `33405` to `33440`."
-)
-
-col1, col2 = st.columns(2)
-
-with col1:
-    scrape_start_range = st.text_input(
-        "Scrape start number",
-        value="33405"
-    )
-
-with col2:
-    scrape_end_range = st.text_input(
-        "Scrape end number",
-        value="33440"
-    )
-
-if st.button("Scrape Paper Metadata"):
-    try:
-        scrape_start_number = int(scrape_start_range)
-        scrape_end_number = int(scrape_end_range)
-
-        if scrape_start_number <= 0:
-            st.error("Start number must be greater than 0.")
-
-        elif scrape_end_number < scrape_start_number:
-            st.error("End number must be greater than or equal to start number.")
-
-        else:
-            with st.spinner("Scraping NBER paper pages..."):
-                scraped_df = scrape_nber_range(
-                    scrape_start_number,
-                    scrape_end_number
-                )
-
-            successful_count = scraped_df["Status"].eq("Scraped").sum()
-
-            st.success(
-                f"Finished. {successful_count} papers scraped successfully."
-            )
-
-            st.dataframe(
-                scraped_df,
-                use_container_width=True,
-                column_config={
-                    "PaperURL": st.column_config.LinkColumn(
-                        "Full Text Access",
-                        display_text="Open NBER Paper"
-                    ),
-                    "DOI": st.column_config.LinkColumn(
-                        "DOI",
-                        display_text="View Paper"
-                    )
-                },
-                column_order=[
-                    col for col in scraped_df.columns
-                    if col != "PDFURL"
-                ]
-            )
-
-            excel_file = dataframe_to_excel(
-                scraped_df,
-                "NBER Papers"
-            )
-
-            st.download_button(
-                label="Download scraped metadata as Excel",
-                data=excel_file,
-                file_name="nber_working_papers_metadata.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-            )
-
-    except ValueError:
-        st.error("Please enter valid numerical values.")
-
-    except Exception as error:
-        st.error("Scraping failed.")
-        st.exception(error)
-
-
-# ---------------- Section 2 ----------------
-
-st.header("Download PDFs and generate page count report")
-
-st.write(
-    "Enter a range of NBER working paper numbers to download PDFs and count pages."
-)
-
-col3, col4 = st.columns(2)
-
-with col3:
-    download_start_range = st.text_input(
-        "Download start number",
-        value="33405"
-    )
-
-with col4:
-    download_end_range = st.text_input(
-        "Download end number",
-        value="33440"
-    )
-
-if st.button("Download PDFs and Generate Report"):
-    try:
-        download_start_number = int(download_start_range)
-        download_end_number = int(download_end_range)
-
-        if download_start_number <= 0:
-            st.error("Start number must be greater than 0.")
-
-        elif download_end_number < download_start_number:
-            st.error("End number must be greater than or equal to start number.")
-
-        else:
-            with st.spinner("Downloading PDFs and counting pages..."):
-                zip_file, page_count_excel, report_df = download_pdfs_and_generate_report(
-                    download_start_number,
-                    download_end_number
-                )
-
-            downloaded_count = report_df["Status"].eq("Downloaded").sum()
-
-            st.success(
-                f"Finished. {downloaded_count} PDFs downloaded successfully."
-            )
-
-            st.dataframe(
-                report_df,
-                use_container_width=True
-            )
-
-            st.download_button(
-                label="Download all PDFs as ZIP",
-                data=zip_file,
-                file_name="nber_papers.zip",
-                mime="application/zip"
-            )
-
-            st.download_button(
-                label="Download PDF page counts as Excel",
-                data=page_count_excel,
-                file_name="pdf_page_counts.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-            )
-
-    except ValueError:
-        st.error("Please enter valid numerical values.")
-
-    except Exception as error:
-        st.error("PDF download failed.")
-        st.exception(error)
-
-# ---------------- Section 3 ----------------
-
-st.header("PDF Page Count - Upload Files")
-
-uploaded_pdfs = st.file_uploader(
-    "Select downloaded NBER PDF files",
-    type=["pdf"],
-    accept_multiple_files=True
-)
-
-if uploaded_pdfs:
-    pdf_records = []
-
-    for pdf_file in uploaded_pdfs:
+with metadata_tab:
+    st.header("Scrape NBER working paper metadata by range")
+    st.markdown("[Official NBER metadata dataset](https://www.nber.org/research/data/nber-working-papers-and-chapters-metadata)")
+    with st.form("metadata_form"):
+        col1, col2 = st.columns(2)
+        start = col1.text_input("Scrape start number", value="36106")
+        end = col2.text_input("Scrape end number", value="36108")
+        submitted = st.form_submit_button("Scrape Paper Metadata")
+    if submitted:
+        st.session_state.pop("metadata_result", None)
         try:
-            reader = PdfReader(
-                BytesIO(pdf_file.getvalue())
+            first, last = validate_range(start, end)
+            with st.spinner("Retrieving paper metadata..."):
+                st.session_state["metadata_result"] = scrape_nber_range(first, last)
+        except Exception as exc:
+            st.error(str(exc))
+    if "metadata_result" in st.session_state:
+        show_metadata(st.session_state["metadata_result"])
+
+with download_tab:
+    st.header("Download PDFs and generate page-count report")
+    st.info("Use only when automated access is authorised by NBER. A paper visible in your browser may not be accessible to Streamlit Cloud. The tool stops on access denial and provides the landing page link.")
+    with st.form("download_form"):
+        col3, col4 = st.columns(2)
+        start = col3.text_input("Download start number", value="36108")
+        end = col4.text_input("Download end number", value="36108")
+        authorised = st.checkbox("I confirm that automated downloading of these papers is permitted.")
+        submitted = st.form_submit_button("Download PDFs and Generate Report")
+    if submitted:
+        st.session_state.pop("pdf_result", None)
+        if not authorised:
+            st.warning("Confirm authorised automated access before downloading.")
+        else:
+            try:
+                first, last = validate_range(start, end)
+                with st.spinner("Processing PDFs..."):
+                    st.session_state["pdf_result"] = download_pdfs_and_generate_report(first, last)
+            except Exception as exc:
+                st.error(str(exc))
+    if "pdf_result" in st.session_state:
+        show_pdf_results(st.session_state["pdf_result"])
+    if st.button("Clear PDF download results", key="clear_pdf"):
+        st.session_state.pop("pdf_result", None)
+        st.rerun()
+
+with upload_tab:
+    st.header("Page counts for previously downloaded PDFs")
+    st.info("Upload only files you are permitted to process on this server. For restricted institutional content, run this application locally or on an approved private server.")
+    files = st.file_uploader("Choose PDFs", type=["pdf"], accept_multiple_files=True)
+    if files:
+        if len(files) > MAX_PAPERS or sum(f.size for f in files) > MAX_BATCH_BYTES:
+            st.error("Select at most 100 files and 100 MB in total.")
+        else:
+            report = count_uploaded_files(files)
+            st.dataframe(report, use_container_width=True, hide_index=True)
+            st.download_button(
+                "Download page-count report",
+                data=dataframe_to_excel(report, "PDF Page Counts"),
+                file_name="uploaded_pdf_page_counts.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key="uploaded_report_xlsx",
             )
-
-            pdf_records.append({
-                "File Name": pdf_file.name,
-                "Number of Pages": len(reader.pages),
-                "Status": "Success"
-            })
-
-        except Exception as error:
-            pdf_records.append({
-                "File Name": pdf_file.name,
-                "Number of Pages": None,
-                "Status": str(error)
-            })
-
-    report_df = pd.DataFrame(pdf_records)
-
-    st.dataframe(
-        report_df,
-        use_container_width=True
-    )
-
-    st.download_button(
-        label="Download Page Count Report",
-        data=dataframe_to_excel(
-            report_df,
-            "PDF Page Counts"
-        ),
-        file_name="nber_pdf_page_counts.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-    )
-# ---------------- Disclaimer ----------------
 
 st.markdown("---")
-
-st.markdown(
-    """
-    **Disclaimer:**
-    This tool only helps access publicly available NBER working paper information and PDFs.
-    Please make sure your usage follows NBER's terms, copyright rules, and fair-use guidelines.
-    """
-)
+st.caption("Use this tool in accordance with NBER access conditions, publisher permissions, and applicable copyright rules. For access problems contact subs@nber.org.")
